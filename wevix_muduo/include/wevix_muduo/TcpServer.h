@@ -1,9 +1,7 @@
 #pragma once
 
-#include <map>
 #include <vector>
 #include <memory>
-#include <mutex>
 #include <functional>
 #include <string>
 
@@ -78,9 +76,6 @@ private:
     
     // 发送完成的回调
     void handleSendComplete(const ConnectionPtr& conn);
-    
-    // 定时器超时清理
-    void removeConnection(int fd);
 
 private:
     // 事件循环相关
@@ -94,10 +89,6 @@ private:
 
     Acceptor acceptor_;                                 // 接收器
     int backlog_;                                       // listen backlog
-
-    // 连接管理
-    std::mutex mutex_;
-    std::map<int, ConnectionPtr> connections_;          // 保存所有活动的连接
 
     // 用户注册的回调
     ConnectionCallback connectionCallback_;

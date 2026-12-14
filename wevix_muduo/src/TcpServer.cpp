@@ -31,11 +31,6 @@ TcpServer::TcpServer(const std::string& ip, uint16_t port, int threadNum, int ba
     {
         // 创建从循环，设置较短的超时时间用于清理
 		std::unique_ptr<EventLoop> loop(new EventLoop(false, 5, 10));
-        
-        // 设置从循环的定时器回调，用于超时剔除连接
-        loop->setTimerCallback(
-            std::bind(&TcpServer::removeConnection, this, std::placeholders::_1)
-        );
 
         subLoops_.push_back(std::move(loop));
     }
@@ -99,16 +94,10 @@ void TcpServer::handleNewConnection(std::unique_ptr<Socket> clientSock)
     conn->setSendCompleteCallback(std::bind(&TcpServer::handleSendComplete, this, std::placeholders::_1));
     if (messageCodec_) conn->setMessageCodec(messageCodec_);    // 若有帧编解码器，应用到该连接（让 Connection 自动处理粘包/拆包）
 
-    // 4. 加入连接管理容器
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        connections_[fd] = conn;
-    }
-
-    // 5. 让所属的从循环也感知到这个连接（用于超时扫描）
+    // 4. 加入所属从循环的定时器超时扫描表
     subLoop->newConnection(conn);
 
-    // 6. 执行用户注册的“新连接建立”回调
+    // 5. 执行用户注册的“新连接建立”回调
     if (connectionCallback_)
     {
         connectionCallback_(conn);
@@ -128,8 +117,6 @@ void TcpServer::handleClose(const ConnectionPtr& conn)
     {
         closeCallback_(conn);
     }
-
-    removeConnection(conn->fd());
 }
 
 void TcpServer::handleError(const ConnectionPtr& conn)
@@ -140,8 +127,6 @@ void TcpServer::handleError(const ConnectionPtr& conn)
     {
         closeCallback_(conn);
     }
-
-    removeConnection(conn->fd());
 }
 
 // 此时执行 handleMessage 的是：IO 线程 (SubLoop)
@@ -173,12 +158,6 @@ void TcpServer::handleSendComplete(const ConnectionPtr& conn)
     {
         sendCompleteCallback_(conn);
     }
-}
-
-void TcpServer::removeConnection(int fd)
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    connections_.erase(fd);
 }
 
 // 让用户调用，设置work

@@ -33,9 +33,11 @@ int createTimerFd(int sec)
     }
     struct itimerspec timeout;
     ::memset(&timeout, 0, sizeof(timeout));
-    timeout.it_value.tv_sec = sec;
-    timeout.it_value.tv_nsec = 0;
-    if (::timerfd_settime(tfd, 0, &timeout, nullptr) < 0)
+    // sec 秒后到期
+    timeout.it_value.tv_sec = sec; 
+    timeout.it_value.tv_nsec = 0;   
+    // it_interval 未设置，所以只触发一次，不是周期定时器
+    if (::timerfd_settime(tfd, 0, &timeout, nullptr) < 0)  
     {
         LOG_ERROR("timerfd_settime failed, fd=%d, errno=%d", tfd, errno);
     }
@@ -49,7 +51,7 @@ EventLoop::EventLoop(bool isMainLoop, int timerInterval, int timeout)
     , epoll_(new Epoll())
     , wakeupFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC))
     , wakeChannel_(new Channel(this, wakeupFd_))
-    , timerFd_(createTimerFd(timeout))
+    , timerFd_(createTimerFd(timeout))  // 第一次启动定时器
     , timerChannel_(new Channel(this, timerFd_))
     , timerInterval_(timerInterval)
     , timeout_(timeout)
@@ -63,7 +65,7 @@ EventLoop::EventLoop(bool isMainLoop, int timerInterval, int timeout)
     wakeChannel_->setReadCallback(std::bind(&EventLoop::handleWakeup, this));
     wakeChannel_->enableReading();
 
-    // 设置定时器通道
+    // 设置定时器通道，把 timerFd_ 注册进 epoll 监听可读。
     timerChannel_->setReadCallback(std::bind(&EventLoop::handleTimer, this));
     timerChannel_->enableReading();
 }
@@ -73,7 +75,6 @@ EventLoop::~EventLoop()
     wakeChannel_->disableAll();
     wakeChannel_->remove();
     ::close(wakeupFd_);
-    
     timerChannel_->disableAll();
     timerChannel_->remove();
     ::close(timerFd_);
@@ -89,6 +90,7 @@ void EventLoop::run()
     while (!stop_)
     {
         std::vector<Channel*> activeChannels;
+        // 无事件的话，这地方会阻塞epoll_wait等待
         epoll_->poll(-1, &activeChannels); 
 
         if (activeChannels.empty())
@@ -123,10 +125,12 @@ void EventLoop::stop()
 
 void EventLoop::runInLoop(Functor cb)
 {
+    // 判断当前线程是work线程，还是事件循环线程
     if (isInLoopThread())
     {
         cb();
     }
+    // 如果是work线程，就把任务投递到对应事件循环线程中
     else
     {
         queueInLoop(std::move(cb));
@@ -174,6 +178,7 @@ void EventLoop::doPendingTasks()
         tasks.swap(pendingTasks_);
     }
 
+    // 循环执行任务
     while (!tasks.empty())
     {
         tasks.front()();
@@ -181,12 +186,14 @@ void EventLoop::doPendingTasks()
     }
 }
 
+// 定时器到期执行函数
+// timerfd到期后，会变为可读fd（内核实现），触发事件，执行该函数（重置闹钟）
 void EventLoop::handleTimer()
 {
-    // 重新设置闹钟
+    // 重新设置闹钟，timerfd可读状态消失（定时器重置）
     struct itimerspec timeout;
     ::memset(&timeout, 0, sizeof(timeout));
-    timeout.it_value.tv_sec = timerInterval_;
+    timeout.it_value.tv_sec = timerInterval_;   // 设置闹钟事件间隔
     ::timerfd_settime(timerFd_, 0, &timeout, nullptr);
 
     if (!isMainLoop_)
@@ -234,6 +241,7 @@ void EventLoop::removeConnection(int fd)
 
 bool EventLoop::isInLoopThread() const
 {
+    // 比较EventLoop 所属 loop 线程的ID 与 当前执行 isInLoopThread() 的线程的 ID
     return threadId_.load(std::memory_order_relaxed) == getTid();
 }
 
