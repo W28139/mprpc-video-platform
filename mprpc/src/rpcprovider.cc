@@ -383,11 +383,8 @@ void RpcProvider::OnMessage(const wevix_muduo::TcpServer::ConnectionPtr& conn,
     auto* context = new RpcResponseContext{conn, response.release(), requestId};
     // 写done回调
     google::protobuf::Closure *done =
-        google::protobuf::NewCallback<RpcProvider,
-                                      RpcResponseContext*>
-                                      (this,
-                                       &RpcProvider::SendRpcResponse,
-                                       context);
+        google::protobuf::NewCallback<RpcProvider,RpcResponseContext*>
+                                      (this,&RpcProvider::SendRpcResponse,context);
 
     // 在框架上根据远端 RPC 请求，调用当前 RPC 节点上发布的方法
     // request/rawResponse 传递原始指针，CallMethod 返回后 request 自动释放
