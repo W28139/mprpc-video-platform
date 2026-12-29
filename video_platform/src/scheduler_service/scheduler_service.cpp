@@ -1,5 +1,7 @@
 #include <string>
 #include <cstdlib>
+#include <cstdio>
+#include <random>
 #include <thread>
 #include <atomic>
 #include <chrono>
@@ -22,6 +24,25 @@ using namespace video_platform;
 
 
 static std::mutex g_schedule_job_mutex;
+
+// 分布式锁唯一 token：128 位随机 hex。不用 PID 构造——多机/容器部署下
+// PID 会重复（容器里通常是 1），无法区分锁的持有者，会导致误删他人锁。
+static std::string MakeLockToken()
+{
+    static std::mutex mu;
+    static std::mt19937_64 rng(std::random_device{}());
+    uint64_t hi, lo;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        hi = rng();
+        lo = rng();
+    }
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                  static_cast<unsigned long long>(hi),
+                  static_cast<unsigned long long>(lo));
+    return std::string("scheduler:") + buf;
+}
 
 // 切分时 ffprobe 的超时：必须小于 RPC 默认 5s 超时（mprpcchannel.cc），
 // 否则客户端先超时重试，同一 job 会被反复探测。
@@ -926,8 +947,8 @@ static bool TryAssignShard(const ShardRecord& shard,
     std::string lock_value;
     if (redis.inited() && redis.enabled())
     {
-        // 保证不同进程lock_valude不同
-        lock_value = "scheduler:" + std::to_string(::getpid());
+        // 唯一随机 token，保证不同实例 lock_value 不同
+        lock_value = MakeLockToken();
 
         // 抢 shard 分布式锁（SET NX EX 原子）
         if (redis.SetNxEx(lock_key, lock_value, 10))
@@ -954,13 +975,10 @@ static bool TryAssignShard(const ShardRecord& shard,
             }
         }
     }
-    // 写锁释放方法：值校验 + DEL（Redis 故障时锁自然 TTL 过期）
+    // 写锁释放方法：Lua 原子"值校验 + DEL"
     auto release_lock = [&]() {
         if (!lock_acquired) return;
-        std::string cur;
-        bool found = false;
-        if (redis.Get(lock_key, cur, found) && found && cur == lock_value)
-            redis.Del(lock_key);
+        redis.ReleaseLock(lock_key, lock_value);
     };
 
     // 直连 Worker 的 AssignShard

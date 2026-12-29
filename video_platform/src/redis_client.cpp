@@ -181,4 +181,19 @@ bool RedisClient::Del(const std::string& key)
     return ok;
 }
 
+bool RedisClient::ReleaseLock(const std::string& key, const std::string& value)
+{
+    static const char* kScript =
+        "if redis.call('get', KEYS[1]) == ARGV[1] then "
+        "return redis.call('del', KEYS[1]) else return 0 end";
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    redisReply* reply = ExecLocked("EVAL %s 1 %s %s",
+                                   kScript, key.c_str(), value.c_str());
+    if (reply == nullptr) return false;
+    bool ok = (reply->type == REDIS_REPLY_INTEGER && reply->integer == 1);
+    freeReplyObject(reply);
+    return ok;
+}
+
 } // namespace video_platform

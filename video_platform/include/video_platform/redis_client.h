@@ -42,6 +42,9 @@ public:
     /// DEL
     bool Del(const std::string& key);
 
+    /// 原子释放分布式锁：仅当 key 的当前值等于 value 时才 DEL（Lua 脚本，防误删他人锁）。
+    bool ReleaseLock(const std::string& key, const std::string& value);
+
 private:
     RedisClient() = default;
     RedisClient(const RedisClient&) = delete;
