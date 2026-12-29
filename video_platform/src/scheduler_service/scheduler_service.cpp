@@ -73,7 +73,7 @@ static bool MarkShardCanceledIfJobTerminal(const std::string& shard_id,
     shard.assigned_worker_id.clear();
     shard.attempt_id.clear();
     shard.updated_at = NowMs();
-    ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status}, shard);
+    ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status}, shard.version, shard);
     return true;
 }
 
@@ -380,7 +380,8 @@ public:
                 // 刚插入的必然是 WAITING，条件更新避免误改任何并发现场
                 ShardStore::GetInstance().UpdateIfStatus(
                     s.shard_id,
-                    {static_cast<int32_t>(ShardStatus::SHARD_WAITING)}, s);
+                    {static_cast<int32_t>(ShardStatus::SHARD_WAITING)},
+                    s.version, s);
             }
             FillScheduleRejected(response, job_id,
                                  "job canceled or terminal during scheduling, shards rolled back");
@@ -477,7 +478,7 @@ public:
                     shard.attempt_id.clear();
                     shard.updated_at = NowMs();
                     // 把shard更改为cancel
-                    ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status}, shard);
+                    ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status}, shard.version, shard);
                     LOG_WARN("SchedulerService::RescheduleShard shard_id=%s job %s "
                              "terminal (%d), marked CANCELED and rejected",
                              shard_id.c_str(), shard.job_id.c_str(), j_status);
@@ -502,7 +503,7 @@ public:
             ShardStore::GetInstance().UpdateIfStatus(
                 shard_id, {static_cast<int32_t>(ShardStatus::SHARD_WAITING),
                            static_cast<int32_t>(ShardStatus::SHARD_RUNNING)},
-                shard);
+                shard.version, shard);
 
             // 检查该 job 是否需要标记为 JOB_FAILED
             CheckAndMarkJobFailed(shard.job_id);
@@ -521,7 +522,7 @@ public:
         // 保留 assigned_worker_id：TryAssignShard 据此降权，优先换节点重试
         shard.attempt_id.clear();
         shard.updated_at = NowMs();
-        ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status}, shard);
+        ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status}, shard.version, shard);
 
         LOG_INFO("SchedulerService::RescheduleShard shard_id=%s retry=%d/%d → WAITING",
                  shard_id.c_str(), shard.retry_count, shard.max_retry);
@@ -577,7 +578,7 @@ public:
                 shard.status = static_cast<int32_t>(ShardStatus::SHARD_FAILED);
                 shard.updated_at = NowMs();
                 ShardStore::GetInstance().UpdateIfStatus(
-                    s.shard_id, {s_running}, shard);
+                    s.shard_id, {s_running}, shard.version, shard);
                 LOG_WARN("SchedulerService::NotifyWorkerOffline: shard %s max retry "
                          "(%d/%d) → FAILED",
                          s.shard_id.c_str(), shard.retry_count, shard.max_retry);
@@ -592,7 +593,7 @@ public:
                 shard.attempt_id.clear();
                 shard.updated_at = NowMs();
                 ShardStore::GetInstance().UpdateIfStatus(
-                    s.shard_id, {s_running}, shard);
+                    s.shard_id, {s_running}, shard.version, shard);
                 ++rescheduled;
                 NotifyShardWaiting(s.shard_id);
                 LOG_INFO("SchedulerService::NotifyWorkerOffline: shard %s → WAITING "
@@ -1037,7 +1038,8 @@ static bool TryAssignShard(const ShardRecord& shard,
         // 条件更新：仅当仍是 WAITING 才推进（防并发取消/终态覆盖/重复分配）
         if (!ShardStore::GetInstance().UpdateIfStatus(
                 fresh.shard_id,
-                {static_cast<int32_t>(ShardStatus::SHARD_WAITING)}, fresh))
+                {static_cast<int32_t>(ShardStatus::SHARD_WAITING)},
+                fresh.version, fresh))
         {
             // CAS 失败：读-写窗口内 shard 被并发取消/改写，但 Worker 已接受并开始执行。
             // DB 未记录 assigned_worker_id，取消流程会漏掉它，必须补发 CancelShard 回滚。
@@ -1139,18 +1141,38 @@ static void SchedulingLoop(std::atomic<bool>& stop_flag)
         {
             // 快照副本，条件更新保证不覆盖并发修改
             ShardRecord fresh = s;
-            fresh.status = static_cast<int32_t>(ShardStatus::SHARD_WAITING);
             fresh.assigned_worker_id.clear();
             fresh.attempt_id.clear();
             fresh.updated_at = NowMs();
+
+            // 恢复视同放弃在跑的这一次尝试：必须推进 retry_count。
+            // 否则 attempt_id 仍是 {shard_id}_attempt_{retry_count}，
+            // 崩溃前那代 Worker 迟到的结果/重调度会与恢复后新分配撞代次
+            if (fresh.retry_count >= fresh.max_retry)
+            {
+                fresh.status = static_cast<int32_t>(ShardStatus::SHARD_CANCELED);
+                if (ShardStore::GetInstance().UpdateIfStatus(
+                        s.shard_id, {s_running}, fresh.version, fresh))
+                {
+                    LOG_WARN("SchedulingLoop: startup recovery: shard %s retry "
+                             "exhausted (%d/%d), marked CANCELED",
+                             s.shard_id.c_str(), fresh.retry_count, fresh.max_retry);
+                    CheckAndMarkJobFailed(fresh.job_id);
+                }
+                continue;
+            }
+
+            fresh.retry_count++;
+            fresh.status = static_cast<int32_t>(ShardStatus::SHARD_WAITING);
             if (ShardStore::GetInstance().UpdateIfStatus(
-                    s.shard_id, {s_running}, fresh))
+                    s.shard_id, {s_running}, fresh.version, fresh))
             {
                 ++recovered;
                 // 恢复的 shard 发事件立即重分配
                 NotifyShardWaiting(s.shard_id);
-                LOG_INFO("SchedulingLoop: startup recovery: reset %s RUNNING → WAITING",
-                         s.shard_id.c_str());
+                LOG_INFO("SchedulingLoop: startup recovery: reset %s RUNNING → WAITING "
+                         "(retry=%d/%d)",
+                         s.shard_id.c_str(), fresh.retry_count, fresh.max_retry);
             }
         }
 
@@ -1270,7 +1292,8 @@ static void SchedulingLoop(std::atomic<bool>& stop_flag)
                     fresh.updated_at = NowMs();
                     ShardStore::GetInstance().UpdateIfStatus(
                         s.shard_id,
-                        {static_cast<int32_t>(ShardStatus::SHARD_RUNNING)}, fresh);
+                        {static_cast<int32_t>(ShardStatus::SHARD_RUNNING)},
+                        fresh.version, fresh);
                     ++timed_out;
                     LOG_WARN("SchedulingLoop: RUNNING timeout for shard %s (worker=%s) "
                              "and retry exhausted (%d/%d), marked CANCELED",
@@ -1288,7 +1311,8 @@ static void SchedulingLoop(std::atomic<bool>& stop_flag)
                 fresh.updated_at = NowMs();
                 ShardStore::GetInstance().UpdateIfStatus(
                     s.shard_id,
-                    {static_cast<int32_t>(ShardStatus::SHARD_RUNNING)}, fresh);
+                    {static_cast<int32_t>(ShardStatus::SHARD_RUNNING)},
+                    fresh.version, fresh);
                 ++timed_out;
                 // 重置为 WAITING 的 shard 发事件立即重分配
                 NotifyShardWaiting(s.shard_id);

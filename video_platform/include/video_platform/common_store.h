@@ -68,6 +68,8 @@ struct ShardRecord {
     int32_t     target_bitrate = 0;
     int64_t     created_at = 0;
     int64_t     updated_at = 0;
+    /// 乐观锁版本号：每次 UPDATE 自增 1；快照读到的值用于 CAS 校验（防 ABA/丢更新）
+    int64_t     version = 0;
 };
 
 class ShardStore {
@@ -77,9 +79,12 @@ public:
     bool Insert(const ShardRecord& shard);
     bool Update(const std::string& shard_id, const ShardRecord& shard);
 
-    /// 条件状态推进（防旧快照覆盖）
+    /// 条件状态推进（防旧快照覆盖）。
+    /// expect_version >= 0 时同时校验版本号（乐观锁，防状态回到原值时的 ABA）；
+    /// expect_version < 0 时不校验版本。更新成功时 version 自增 1。
     bool UpdateIfStatus(const std::string& shard_id,
                         const std::vector<int32_t>& expect_statuses,
+                        int64_t expect_version,
                         const ShardRecord& shard);
 
     bool Delete(const std::string& shard_id);

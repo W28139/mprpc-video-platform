@@ -421,15 +421,22 @@ static void test_shard_update_if_status()
     CHECK(store.Insert(s));
 
     s.status = 8;   // CANCELED
-    CHECK(store.UpdateIfStatus(shard_id, {6}, s));          // FAILED → CANCELED
+    CHECK(store.UpdateIfStatus(shard_id, {6}, s.version, s));   // FAILED → CANCELED (v0→v1)
     auto got = store.Get(shard_id);
     CHECK(got.has_value() && got->status == 8);
+    CHECK(got.has_value() && got->version == 1);
 
-    auto stale = s;
+    auto stale = s;   // version 仍为 0 的旧快照
     stale.status = 6;
-    CHECK(!store.UpdateIfStatus(shard_id, {6}, stale));     // 陈旧快照拒绝
+    CHECK(!store.UpdateIfStatus(shard_id, {6}, stale.version, stale));  // 陈旧快照拒绝
+
+    // ABA 防护：把状态切回 6（v1→v2），旧快照状态虽与 6 匹配但版本已过期 → 必须拒绝
+    auto v1 = *got;
+    v1.status = 6;
+    CHECK(store.UpdateIfStatus(shard_id, {8}, v1.version, v1));
+    CHECK(!store.UpdateIfStatus(shard_id, {6}, stale.version, stale));
     got = store.Get(shard_id);
-    CHECK(got.has_value() && got->status == 8);
+    CHECK(got.has_value() && got->status == 6 && got->version == 2);
 
     CHECK(store.Delete(shard_id));
     PASS();

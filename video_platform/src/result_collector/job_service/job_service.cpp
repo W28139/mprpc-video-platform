@@ -304,7 +304,8 @@ public:
             int from_status = st;   // 快照前置状态
             s.status = s_canceled;
             s.updated_at = NowMs();
-            ShardStore::GetInstance().UpdateIfStatus(s.shard_id, {from_status}, s);
+            ShardStore::GetInstance().UpdateIfStatus(s.shard_id, {from_status},
+                                                     s.version, s);
             ++canceled_count;
         }
         LOG_INFO("JobService::CancelJob job_id=%s: canceled %d shards",

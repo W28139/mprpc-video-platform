@@ -28,7 +28,7 @@ static const char* kCreateTables[] = {
         "input_path VARCHAR(512) NOT NULL DEFAULT '', output_path VARCHAR(512) NOT NULL DEFAULT '', "
         "target_resolution VARCHAR(16) NOT NULL DEFAULT '', "
         "target_bitrate INT NOT NULL DEFAULT 0, created_at BIGINT NOT NULL DEFAULT 0, "
-        "updated_at BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (shard_id), "
+        "updated_at BIGINT NOT NULL DEFAULT 0, version BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (shard_id), "
         "INDEX idx_job (job_id), INDEX idx_worker (assigned_worker), INDEX idx_status (status)"
     ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
@@ -108,6 +108,16 @@ bool MysqlPool::Init()
             LOG_ERROR("MysqlPool: auto create table failed: %s", mysql_error(conn));
             return false;
         }
+    }
+
+    // 旧库迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，
+    // 这里为 shards 补乐观锁 version 列（errno 1060 = 列已存在，幂等忽略）
+    if (mysql_query(conn,
+            "ALTER TABLE shards ADD COLUMN version BIGINT NOT NULL DEFAULT 0") != 0
+        && mysql_errno(conn) != 1060)
+    {
+        LOG_ERROR("MysqlPool: migrate shards.version failed: %s", mysql_error(conn));
+        return false;
     }
 
     inited_ = true;

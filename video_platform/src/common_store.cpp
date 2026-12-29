@@ -100,7 +100,7 @@ static JobRecord ParseJobRow(const std::vector<std::string>& r)
 static const char* kShardColumns =
     "shard_id,job_id,shard_index,start_ms,duration_ms,status,assigned_worker,"
     "attempt_id,retry_count,max_retry,input_path,output_path,"
-    "target_resolution,target_bitrate,created_at,updated_at";
+    "target_resolution,target_bitrate,created_at,updated_at,version";
 
 static ShardRecord ParseShardRow(const std::vector<std::string>& r)
 {
@@ -121,6 +121,7 @@ static ShardRecord ParseShardRow(const std::vector<std::string>& r)
     shard.target_bitrate       = std::stoi(r[13]);
     shard.created_at           = std::stoll(r[14]);
     shard.updated_at           = std::stoll(r[15]);
+    shard.version              = std::stoll(r[16]);
     return shard;
 }
 
@@ -299,7 +300,8 @@ bool ShardStore::Insert(const ShardRecord& shard)
         << g.Escape(shard.attempt_id) << "'," << shard.retry_count << "," << shard.max_retry
         << ",'" << g.Escape(shard.input_path) << "','" << g.Escape(shard.output_path) << "','"
         << g.Escape(shard.target_resolution) << "',"
-        << shard.target_bitrate << "," << shard.created_at << "," << shard.updated_at << ")";
+        << shard.target_bitrate << "," << shard.created_at << "," << shard.updated_at
+        << "," << shard.version << ")";
     if (!g.Execute(sql.str())) {
         if (g.Errno() == 1062) return false;   // duplicate key：幂等拒绝（非错误）
         LOG_ERROR("ShardStore::Insert failed (shard=%s): %s",
@@ -311,12 +313,13 @@ bool ShardStore::Insert(const ShardRecord& shard)
 
 bool ShardStore::Update(const std::string& shard_id, const ShardRecord& shard)
 {
-    // 无条件更新 = 空 expect_statuses 的条件更新
-    return UpdateIfStatus(shard_id, {}, shard);
+    // 无条件更新（不校验版本）= 空 expect_statuses 的条件更新
+    return UpdateIfStatus(shard_id, {}, -1, shard);
 }
 
 bool ShardStore::UpdateIfStatus(const std::string& shard_id,
                                 const std::vector<int32_t>& expect_statuses,
+                                int64_t expect_version,
                                 const ShardRecord& shard)
 {
     MysqlConnectionGuard g(MysqlPool::GetInstance());
@@ -337,6 +340,8 @@ bool ShardStore::UpdateIfStatus(const std::string& shard_id,
         << "',target_bitrate=" << shard.target_bitrate
         << ",created_at=" << shard.created_at
         << ",updated_at=" << shard.updated_at
+        // 版本自增在 SQL 内完成，避免并发下把旧值写回
+        << ",version=version+1"
         << " WHERE shard_id='" << g.Escape(shard_id) << "'";
     if (!expect_statuses.empty())
     {
@@ -347,6 +352,11 @@ bool ShardStore::UpdateIfStatus(const std::string& shard_id,
             sql << expect_statuses[i];
         }
         sql << ")";
+    }
+    if (expect_version >= 0)
+    {
+        // 乐观锁版本校验：状态即使回到原值（ABA），版本号也已推进 → 拒绝旧快照
+        sql << " AND version=" << expect_version;
     }
     if (!g.Execute(sql.str())) {
         LOG_ERROR("ShardStore::Update failed (shard=%s): %s",
@@ -434,7 +444,8 @@ bool ShardStore::InsertOrUpdate(const ShardRecord& shard)
         << g.Escape(shard.attempt_id) << "'," << shard.retry_count << "," << shard.max_retry
         << ",'" << g.Escape(shard.input_path) << "','" << g.Escape(shard.output_path) << "','"
         << g.Escape(shard.target_resolution) << "',"
-        << shard.target_bitrate << "," << shard.created_at << "," << shard.updated_at << ") "
+        << shard.target_bitrate << "," << shard.created_at << "," << shard.updated_at
+        << "," << shard.version << ") "
         << "ON DUPLICATE KEY UPDATE job_id=VALUES(job_id),shard_index=VALUES(shard_index),"
         << "start_ms=VALUES(start_ms),duration_ms=VALUES(duration_ms),status=VALUES(status),"
         << "assigned_worker=VALUES(assigned_worker),attempt_id=VALUES(attempt_id),"
@@ -442,7 +453,7 @@ bool ShardStore::InsertOrUpdate(const ShardRecord& shard)
         << "input_path=VALUES(input_path),output_path=VALUES(output_path),"
         << "target_resolution=VALUES(target_resolution),"
         << "target_bitrate=VALUES(target_bitrate),created_at=VALUES(created_at),"
-        << "updated_at=VALUES(updated_at)";
+        << "updated_at=VALUES(updated_at),version=version+1";
     if (!g.Execute(sql.str())) {
         LOG_ERROR("ShardStore::InsertOrUpdate failed (shard=%s): %s",
                   shard.shard_id.c_str(), g.Error().c_str());

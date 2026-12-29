@@ -142,7 +142,8 @@ public:
             shard.assigned_worker_id = worker_id;
             shard.output_path = request->output_path();
             shard.updated_at = NowMs();
-            ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status}, shard);
+            ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status},
+                                                     shard.version, shard);
         }
 
         LOG_INFO("ResultCollectorService: shard %s → %s (attempt=%s)",
