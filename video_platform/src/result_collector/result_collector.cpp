@@ -20,15 +20,6 @@
 using namespace video_platform;
 
 
-/// 从 attempt_id 解析重试次数，格式：{shard_id}_attempt_{N}
-static int parseRetryFromAttempt(const std::string& attempt_id)
-{
-    auto pos = attempt_id.rfind('_');
-    if (pos == std::string::npos) return 0;
-    try { return std::stoi(attempt_id.substr(pos + 1)); }
-    catch (...) { return 0; }
-}
-
 class ResultCollectorServiceImpl : public ResultCollectorService {
 public:
     static void TerminalSweepLoop(std::atomic<bool>& stop_flag);
@@ -76,14 +67,62 @@ public:
         }
         auto shard = shard_opt.value();
 
-        // 2. attempt_id 幂等校验：拒绝旧 attempt 的过期结果
-        int stored_retry = parseRetryFromAttempt(shard.attempt_id);     // 最新进度
-        int incoming_retry = parseRetryFromAttempt(attempt_id);         // 本次进度
-        if (!shard.attempt_id.empty() && incoming_retry < stored_retry)
+        // 2. attempt_id fencing 校验：只有"当前 RUNNING 的 attempt"的结果才允许落库。
+        //    正向不变量（替代旧的"重试次数比较 + 三个终态白名单"）：
+        //    - WAITING（已被 RescheduleShard/超时/离线重置，attempt_id 已清空）
+        //      与旧 attempt 的迟到结果一律拒绝，不得覆盖重置后的状态；
+        //    - SUCCESS / 同 attempt 的 FAILED / CANCELED 属于重复或迟到上报，
+        //      保持 accepted=true 幂等应答（Worker 端把 accepted=false 视作确定性拒绝，
+        //      已落库结果的重复上报不应触发 Worker 的 ERROR 重试链）。
+        const bool same_attempt = (shard.attempt_id == attempt_id);
+        const bool is_running   = (shard.status == static_cast<int32_t>(ShardStatus::SHARD_RUNNING));
+        if (!(is_running && same_attempt))
         {
+            // 幂等检查1：已 SUCCESS 的不再处理
+            if (shard.status == static_cast<int32_t>(ShardStatus::SHARD_SUCCESS))
+            {
+                LOG_INFO("ResultCollectorService: shard %s already SUCCESS (idempotent)",
+                         shard_id.c_str());
+                response->set_error_code(0);
+                response->set_error_msg("");
+                response->set_accepted(true);
+                response->set_job_done(CheckJobDone(job_id));
+                return;
+            }
+
+            // 幂等检查2：同 attempt 的重复上报直接忽略
+            if (shard.status == static_cast<int32_t>(ShardStatus::SHARD_FAILED)
+                && same_attempt)
+            {
+                LOG_INFO("ResultCollectorService: shard %s already processed for same "
+                         "attempt=%s (status=%d, idempotent, fix #8/#3)",
+                         shard_id.c_str(), attempt_id.c_str(), shard.status);
+                response->set_error_code(0);
+                response->set_error_msg("duplicate result for same attempt, ignored");
+                response->set_accepted(true);
+                response->set_job_done(CheckJobDone(job_id));
+                return;
+            }
+
+            // 幂等检查3：已 CANCELED 的不再处理（迟到结果不得翻回 SUCCESS/FAILED）
+            if (shard.status == static_cast<int32_t>(ShardStatus::SHARD_CANCELED))
+            {
+                LOG_INFO("ResultCollectorService: shard %s already CANCELED, ignoring "
+                         "late result (attempt=%s, success=%d)",
+                         shard_id.c_str(), attempt_id.c_str(),
+                         static_cast<int>(request->is_success()));
+                response->set_error_code(0);
+                response->set_error_msg("shard canceled, late result ignored");
+                response->set_accepted(true);
+                response->set_job_done(CheckJobDone(job_id));
+                return;
+            }
+
+            // 其余情况：status=WAITING / attempt 不匹配 / FAILED 但 attempt 不同 → 过期结果
             LOG_INFO("ResultCollectorService: rejecting stale result for shard %s "
-                     "(incoming attempt retry=%d < stored retry=%d)",
-                     shard_id.c_str(), incoming_retry, stored_retry);
+                     "(status=%d, incoming attempt=%s, stored attempt=%s)",
+                     shard_id.c_str(), shard.status,
+                     attempt_id.c_str(), shard.attempt_id.c_str());
             response->set_error_code(0);
             response->set_error_msg("stale result from old attempt, ignored");
             response->set_accepted(false);
@@ -91,48 +130,7 @@ public:
             return;
         }
 
-        // 3. 幂等检查1：已 SUCCESS 的不再处理
-        // shard.attempt_id = MySQL 中的尝试代次；attempt_id = 本次上报对应的代次
-        if (shard.status == static_cast<int32_t>(ShardStatus::SHARD_SUCCESS))
-        {
-            LOG_INFO("ResultCollectorService: shard %s already SUCCESS (idempotent)",
-                     shard_id.c_str());
-            response->set_error_code(0);
-            response->set_error_msg("");
-            response->set_accepted(true);
-            response->set_job_done(CheckJobDone(job_id));
-            return;
-        }
-
-        // 3. 幂等检查2：同 attempt 的重复上报直接忽略
-        if (shard.status == static_cast<int32_t>(ShardStatus::SHARD_FAILED)
-            && shard.attempt_id == attempt_id)
-        {
-            LOG_INFO("ResultCollectorService: shard %s already processed for same "
-                     "attempt=%s (status=%d, idempotent, fix #8/#3)",
-                     shard_id.c_str(), attempt_id.c_str(), shard.status);
-            response->set_error_code(0);
-            response->set_error_msg("duplicate result for same attempt, ignored");
-            response->set_accepted(true);
-            response->set_job_done(CheckJobDone(job_id));
-            return;
-        }
-
-        // 3. 幂等检查3：已 CANCELED 的不再处理（迟到结果不得翻回 SUCCESS/FAILED）
-        if (shard.status == static_cast<int32_t>(ShardStatus::SHARD_CANCELED))
-        {
-            LOG_INFO("ResultCollectorService: shard %s already CANCELED, ignoring "
-                     "late result (attempt=%s, success=%d)",
-                     shard_id.c_str(), attempt_id.c_str(),
-                     static_cast<int>(request->is_success()));
-            response->set_error_code(0);
-            response->set_error_msg("shard canceled, late result ignored");
-            response->set_accepted(true);
-            response->set_job_done(CheckJobDone(job_id));
-            return;
-        }
-
-        // 4. 更新 shard 状态，记录最新的shard
+        // 3. 更新 shard 状态，记录最新的shard
         {
             int from_status = shard.status;
             shard.status = request->is_success()
@@ -142,8 +140,22 @@ public:
             shard.assigned_worker_id = worker_id;
             shard.output_path = request->output_path();
             shard.updated_at = NowMs();
-            ShardStore::GetInstance().UpdateIfStatus(shard_id, {from_status},
-                                                     shard.version, shard);
+            // CAS 返回值必须检查：读库到写库之间 Scheduler 可能已把 shard 推进
+            // （超时重置/取消/新 attempt），CAS 失败说明本次结果已过期，
+            // 不得继续走 RescheduleShard / CheckJobDone
+            if (!ShardStore::GetInstance().UpdateIfStatus(
+                    shard_id, {from_status}, shard.version, shard))
+            {
+                LOG_WARN("ResultCollectorService: shard %s CAS update failed "
+                         "(concurrent state change), discarding result "
+                         "(attempt=%s, from_status=%d)",
+                         shard_id.c_str(), attempt_id.c_str(), from_status);
+                response->set_error_code(0);
+                response->set_error_msg("stale result, concurrent state change");
+                response->set_accepted(false);
+                response->set_job_done(false);
+                return;
+            }
         }
 
         LOG_INFO("ResultCollectorService: shard %s → %s (attempt=%s)",
