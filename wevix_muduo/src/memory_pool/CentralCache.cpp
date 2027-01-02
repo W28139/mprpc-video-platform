@@ -234,10 +234,9 @@ void CentralCache::returnRange(void* start, size_t size, size_t index)
     size_t blockSize = (index + 1) * ALIGNMENT;
     size_t blockCount = size / blockSize;
 
-    // 获取桶级互斥锁
-    std::lock_guard<std::mutex> lock(locks_[index]);
-
     // ---- 找到归还链表的尾节点 ----
+    // 归还链表由调用方线程独占（仅存在于本线程 ThreadCache 中），
+    // 交给 CentralCache 前无并发访问，可在锁外遍历，缩短临界区
     void* end = start;
     size_t count = 1;
     while (*reinterpret_cast<void**>(end) != nullptr && count < blockCount)
@@ -245,6 +244,9 @@ void CentralCache::returnRange(void* start, size_t size, size_t index)
         end = *reinterpret_cast<void**>(end);
         count++;
     }
+
+    // 获取桶级互斥锁
+    std::lock_guard<std::mutex> lock(locks_[index]);
 
     // ---- 头插法：CentralCache 现有链表接在归还链表后面 ----
     // 合并前：归还链表 start→...→end→nullptr  |  CentralCache oldHead→...
