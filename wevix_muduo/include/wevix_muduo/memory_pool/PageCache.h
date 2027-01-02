@@ -14,8 +14,11 @@ public:
 
     static PageCache& getInstance()
     {
-        static PageCache instance;
-        return instance;
+        // 进程级单例，故意不析构（new 后不 delete，进程退出由 OS 回收）。
+        // ~ThreadCache → CentralCache::returnRange → PageCache::deallocateSpan
+        // 可能发生在静态对象析构阶段，PageCache 必须先于 CentralCache 存活。
+        static PageCache* instance = new PageCache();
+        return *instance;
     }
 
     // 分配 numPages 页的连续内存（页对齐，已清零）

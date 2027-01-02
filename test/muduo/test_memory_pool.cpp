@@ -7,8 +7,76 @@
 #include <random>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <stdexcept>
+#include <unistd.h>
+#include <sys/types.h>
 
 using namespace wevix_muduo::memory_pool;
+
+// 读取当前进程 RSS（KB），用于线程退出回收测试
+static size_t readRssKb()
+{
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long total = 0, resident = 0;
+    if (fscanf(f, "%lu %lu", &total, &resident) != 2) resident = 0;
+    fclose(f);
+    return resident * static_cast<size_t>(sysconf(_SC_PAGESIZE) / 1024);
+}
+
+// 子线程：分配 100 块 16KB（1.6MB）后全部释放——全部滞留在本线程 ThreadCache，
+// 线程退出时只有 ~ThreadCache 显式归还才能回到 CentralCache 复用
+static void threadCacheFillAndExit()
+{
+    const size_t BLOCK = 16 * 1024;
+    const int COUNT = 100;
+    std::vector<void*> ptrs;
+    ptrs.reserve(COUNT);
+    for (int i = 0; i < COUNT; ++i)
+        ptrs.push_back(MemoryPool::allocate(BLOCK));
+    for (void* p : ptrs)
+        MemoryPool::deallocate(p, BLOCK);
+}
+
+// 线程退出回收测试：验证 thread_local ThreadCache 析构时把缓存块归还 CentralCache
+// 未回收时每轮线程都是新 mmap 的 Span，RSS 随线程轮换线性增长（40 轮 ≈ 64MB）；
+// 修复后块被归还复用，RSS 基本持平
+void testThreadExitCacheReclaim()
+{
+    std::cout << "Running thread exit cache reclaim test..." << std::endl;
+
+    // 预热一轮，排除首次分配/线程栈等一次性开销
+    {
+        std::thread t(threadCacheFillAndExit);
+        t.join();
+    }
+
+    const size_t baseline = readRssKb();
+
+    const int ROUNDS = 40;
+    for (int i = 0; i < ROUNDS; ++i)
+    {
+        std::thread t(threadCacheFillAndExit);
+        t.join();
+    }
+
+    const size_t after = readRssKb();
+    const size_t growthKb = (after > baseline) ? (after - baseline) : 0;
+
+    std::cout << "RSS baseline=" << baseline << "KB, after=" << after
+              << "KB, growth=" << growthKb << "KB" << std::endl;
+
+    // 修复后增长应在几 MB 以内；未修复会增长 ~64MB
+    if (growthKb >= 16 * 1024)
+    {
+        std::cerr << "Thread exit cache reclaim test FAILED: RSS growth "
+                  << growthKb << "KB, blocks cached in exited thread are leaked"
+                  << std::endl;
+        throw std::runtime_error("thread exit cache reclaim failed");
+    }
+    std::cout << "Thread exit cache reclaim test passed!" << std::endl;
+}
 
 // 基础分配测试
 void testBasicAllocation() 
@@ -193,6 +261,7 @@ int main()
         testMultiThreading();
         testEdgeCases();
         testStress();
+        testThreadExitCacheReclaim();
 
         std::cout << "All tests passed successfully!" << std::endl;
         return 0;

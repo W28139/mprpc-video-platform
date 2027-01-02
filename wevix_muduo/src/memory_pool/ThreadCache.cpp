@@ -57,6 +57,37 @@ void ThreadCache::deallocate(void* ptr, size_t size)
     }
 }
 
+// ~ThreadCache —— 线程退出回收
+// 线程退出时 thread_local 对象析构，只销毁指针数组本身；不显式归还的话，
+// 各大小类别链表里缓存的空闲块会随指针入口丢失而永久泄漏，所属 Span 也永远
+// 凑不齐 blockCount 归还 PageCache。逐类别把整条空闲链表交还 CentralCache。
+ThreadCache::~ThreadCache()
+{
+    for (size_t i = 0; i < FREE_LIST_SIZE; ++i)
+    {
+        void* head = freeList_[i];
+        uint16_t count = freeListSize_[i];
+        if (!head || count == 0)
+            continue;
+
+        // 先清本地记录，即使后续归还异常也不会对同一批块二次归还
+        freeList_[i] = nullptr;
+        freeListSize_[i] = 0;
+
+        size_t blockSize = (i + 1) * ALIGNMENT;
+        try
+        {
+            CentralCache::getInstance().returnRange(
+                head, static_cast<size_t>(count) * blockSize, i);
+        }
+        catch (...)
+        {
+            // 析构函数默认 noexcept，异常逃逸会直接 std::terminate；
+            // 单个大小类别归还失败不影响其余类别继续回收
+        }
+    }
+}
+
 bool ThreadCache::shouldReturnToCentralCache(size_t index)
 {
     size_t size = freeListSize_[index];

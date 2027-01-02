@@ -24,6 +24,11 @@ public:
     // 释放 ptr 指向的 size 字节内存
     void deallocate(void* ptr, size_t size);
 
+    // 析构：线程退出时把本地缓存的所有空闲块归还 CentralCache。
+    // thread_local 对象析构只会销毁指针数组本身，指针指向的内存块必须显式归还，
+    // 否则这些块从 CentralCache/PageCache 视角永久失联（Span 无法完整回收）。
+    ~ThreadCache();
+
 private:
     // 构造函数：清零所有链表头和计数器
     ThreadCache()

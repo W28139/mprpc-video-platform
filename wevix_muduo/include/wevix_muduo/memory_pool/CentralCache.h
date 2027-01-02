@@ -27,8 +27,12 @@ class CentralCache
 public:
     static CentralCache& getInstance()
     {
-        static CentralCache instance;
-        return instance;
+        // 进程级单例，故意不析构（new 后不 delete，进程退出由 OS 回收）。
+        // 主线程的 thread_local ThreadCache 构造早于 CentralCache，按
+        // [basic.start.term] 后构造的静态单例先析构 —— 若 CentralCache 先被
+        // 销毁，~ThreadCache 归还内存块时就会访问已销毁对象。
+        static CentralCache* instance = new CentralCache();
+        return *instance;
     }
 
     // 向 ThreadCache 批量分发内存块（返回 BATCH_SIZE 块的链表头）
