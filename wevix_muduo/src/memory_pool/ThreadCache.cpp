@@ -90,8 +90,7 @@ ThreadCache::~ThreadCache()
 
 bool ThreadCache::shouldReturnToCentralCache(size_t index)
 {
-    size_t size = freeListSize_[index];
-    return ((size & 1023) == 0) && (size > 1024);
+    return freeListSize_[index] >= 1024;
 }
 
 void* ThreadCache::fetchFromCentralCache(size_t index)

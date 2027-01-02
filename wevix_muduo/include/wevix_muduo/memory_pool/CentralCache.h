@@ -68,9 +68,9 @@ private:
 private:
     // ---- 自由链表与锁 ----
     // centralFreeList_[i] → 大小类别 i 的空闲块链表头（单向链表，next 存于块前 8 字节）
-    std::array<std::atomic<void*>, FREE_LIST_SIZE> centralFreeList_;
-    // locks_[i] 保护 centralFreeList_[i] 的并发访问（桶级自旋锁）
-    std::array<std::atomic_flag, FREE_LIST_SIZE> locks_;
+    std::array<void*, FREE_LIST_SIZE> centralFreeList_;
+    // locks_[i] 保护 centralFreeList_[i] 的并发访问（桶级互斥锁）
+    std::array<std::mutex, FREE_LIST_SIZE> locks_;
 
     // ---- SpanTracker 无锁存储 ----
     // 两层结构：
@@ -94,8 +94,9 @@ private:
     static const size_t MAX_DELAY_COUNT = 48;    // 累计归还操作 48 次后触发检查
     // 优化 #25：size_t → uint16_t（缓存足迹 256KB → 64KB）。
     // 上限边界：MAX_DELAY_COUNT(48)+1 = 49 < 65535 ✓
-    std::array<std::atomic<uint16_t>, FREE_LIST_SIZE> delayCounts_;
-    std::array<std::chrono::steady_clock::time_point, FREE_LIST_SIZE> lastReturnTimes_;
+    // 仅在持桶锁时访问，无需 atomic
+    std::array<uint16_t, FREE_LIST_SIZE> delayCounts_; // 	各桶累计批量归还操作次数
+    std::array<std::chrono::steady_clock::time_point, FREE_LIST_SIZE> lastReturnTimes_; // 	各桶上一次执行回收检查的时间
     static const std::chrono::milliseconds DELAY_INTERVAL; // 1 秒
 };
 
