@@ -67,6 +67,7 @@ void* CentralCache::fetchRange(size_t index, size_t& outBatchNum)
         size_t size = (index + 1) * ALIGNMENT;
 
         // 向 PageCache 申请 Span（返回页对齐的连续内存起始地址）
+        // 单块大小 ≤ 32KiB，统一申请 8 页，单块大小 > 32KiB，按照实际需要的页数向上取整。
         result = fetchFromPageCache(size);
         if (!result)
         {
@@ -88,32 +89,38 @@ void* CentralCache::fetchRange(size_t index, size_t& outBatchNum)
         if (blockNum > 1)
         {
             // ---- 切分 Span 为 blockNum 个 size 大小的小块，串成单向链表 ----
+            // 同一 Span 切出的块地址严格递增且等距（块 i 位于 start + i * size），
+            // 因此批次尾节点可以直接用地址计算，无需沿链表遍历 31 次。
             //
             // 内存布局（size=32B）：
             //   [块0: 0x1000] [块1: 0x1020] [块2: 0x1040] ...
             // 链表：块0.next=块1, 块1.next=块2, ..., 块N.next=nullptr
-            for (size_t i = 1; i < blockNum; ++i)
+
+            // ---- 批量传输：取前 BATCH_SIZE 块返回，剩余留在 CentralCache ----
+            batchCount = (blockNum < BATCH_SIZE) ? blockNum : BATCH_SIZE;
+
+            // 批次内串联（块 0 .. batchCount-1），尾节点（start + (batchCount-1)*size）断开
+            for (size_t i = 1; i < batchCount; ++i)
             {
                 void* current = start + (i - 1) * size;
                 void* next    = start + i * size;
                 *reinterpret_cast<void**>(current) = next;
             }
-            *reinterpret_cast<void**>(start + (blockNum - 1) * size) = nullptr;
+            *reinterpret_cast<void**>(start + (batchCount - 1) * size) = nullptr;
 
-            // ---- 批量传输：取前 BATCH_SIZE 块返回，剩余留在 CentralCache ----
-            // 传输的块数
-            batchCount = 1;
-            // 传输的尾指针
-            void* batchTail = result;
-            while (batchCount < BATCH_SIZE && batchCount < blockNum &&
-                   *reinterpret_cast<void**>(batchTail) != nullptr)
+            // 剩余部分（块 batchCount .. blockNum-1）串联后放入空闲列表
+            void* rest = nullptr;
+            if (batchCount < blockNum)
             {
-                batchTail = *reinterpret_cast<void**>(batchTail);
-                batchCount++;
+                rest = start + batchCount * size;
+                for (size_t i = batchCount + 1; i < blockNum; ++i)
+                {
+                    void* current = start + (i - 1) * size;
+                    void* next    = start + i * size;
+                    *reinterpret_cast<void**>(current) = next;
+                }
+                *reinterpret_cast<void**>(start + (blockNum - 1) * size) = nullptr;
             }
-            // rest为断开后的第一个块地址，用 ntralFreeList_
-            void* rest = *reinterpret_cast<void**>(batchTail);
-            *reinterpret_cast<void**>(batchTail) = nullptr; // 在批次尾断开
 
             // 把传入上层后剩余的块放入空闲列表
             centralFreeList_[index] = rest;
@@ -205,16 +212,18 @@ void* CentralCache::fetchRange(size_t index, size_t& outBatchNum)
         *reinterpret_cast<void**>(batchTail) = nullptr;
         centralFreeList_[index] = rest;
 
+        // 更新 SpanTracker 的空闲块计数，将已经分发给 ThreadCache 的内存块，从所属 Span 的空闲块计数中扣除
         SpanTracker* cur = nullptr;
         void* current = result;
         for (size_t i = 0; i < batchCount; ++i)
         {
+            // 如果当前current块不在当前cur(span)地址范围内再重新计算cur，不用查找计算(优化点)(相邻链表节点可能属于同一 Span 的特点)
             if (!cur ||
                 current < cur->spanAddr.load(std::memory_order_relaxed) ||
                 current >= static_cast<char*>(cur->spanAddr.load(std::memory_order_relaxed)) +
                              cur->numPages.load(std::memory_order_relaxed) * PageCache::PAGE_SIZE)
             {
-                cur = getSpanTracker(current);   // 典型情况整个批次只进 1 次
+                cur = getSpanTracker(current); 
             }
             if (cur)
                 cur->freeCount.fetch_sub(1, std::memory_order_release);
